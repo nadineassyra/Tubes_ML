@@ -938,6 +938,8 @@ def main():
             if halaman != st.session_state["halaman_app"]:
                 st.session_state["halaman_app"] = halaman
                 st.rerun()
+            st.divider()
+            st.caption("Pusat Evaluasi Model berisi metrik, grafik, eksperimen, dan detail teknis untuk kebutuhan presentasi.")
 
     st.divider()
     halaman = st.session_state["halaman_app"]
@@ -958,4 +960,3 @@ def main():
 
 
 main()
-
