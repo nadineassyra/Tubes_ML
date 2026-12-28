@@ -2,15 +2,13 @@ import numpy as np
 import pandas as pd
 from sklearn.base import BaseEstimator, TransformerMixin
 
-# Batas maksimum harga kendaraan
+# Batas atas harga yang masuk akal (data tertinggi sekitar $2,07 juta). Mencegah ledakan eksponensial
+# ketika model log-linear mengekstrapolasi pada mobil super langka.
 MSRP_MAKS = 2_500_000
 
 
 def expm1_dibatasi(z):
-    """
-    Mengembalilkan prediksi dari skala log1p ke skala MSRP.
-    Batas maksimum digunakan untuk mencegah prediksi harga terlalu tinggi.
-    """
+    """Kebalikan log1p dengan batas atas harga, dipakai sebagai inverse_func TransformedTargetRegressor."""
     return np.expm1(np.clip(z, None, np.log1p(MSRP_MAKS)))
 
 
@@ -57,8 +55,8 @@ class VehicleFeatureBuilder(BaseEstimator, TransformerMixin):
         # Engine HP: median grup (Make, Cylinders) dari data latih, lalu median global
         kunci = pd.MultiIndex.from_frame(X[["Make", "Engine Cylinders"]])
         dari_grup = pd.Series(kunci.map(self.hp_group_medians_).to_numpy(dtype=float), index=X.index)
-        X["Engine HP"] = X["Engine HP"].fillna(dari_grup).fillna(self.hp_global_median_
-)
+        X["Engine HP"] = X["Engine HP"].fillna(dari_grup).fillna(self.hp_global_median_)
+
         # Kategori pasar menjadi kolom biner dengan daftar kolom yang selalu sama
         mc = X["Market Category"].fillna("Standard").str.get_dummies(sep=",")
         mc.columns = [self._nama_mc(c) for c in mc.columns]

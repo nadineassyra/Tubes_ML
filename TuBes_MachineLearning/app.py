@@ -18,7 +18,6 @@ from vehicle_features import VehicleFeatureBuilder, expm1_dibatasi  # noqa: F401
 BASE_DIR = Path(__file__).resolve().parent
 MODEL_PATH = BASE_DIR / "model_msrp.joblib"
 OPTIONS_PATH = BASE_DIR / "app_options.json"
-DATA_PATH = BASE_DIR / "data.csv"
 
 _UBJSON_INT_FMTS = {
     "i": (">b", 1),
@@ -170,9 +169,15 @@ def muat_opsi():
 
 
 @st.cache_data
-def muat_data():
-    """Muat dataset kendaraan asli hanya saat skenario sidebar dijalankan."""
-    return pd.read_csv(DATA_PATH)
+def _muat_df_opsi(opsi: dict) -> pd.DataFrame:
+    """Bangun tabel kombinasi spesifikasi dari app_options.json, tanpa membaca CSV."""
+    if "vehicle_options" not in opsi:
+        raise ValueError(
+            "app_options.json belum memiliki key 'vehicle_options'. "
+            "Ekspor daftar kombinasi spesifikasi kendaraan dari Colab terlebih dahulu."
+        )
+    df = pd.DataFrame(opsi["vehicle_options"])
+    return df
 
 
 def _format_delta_dolar(nilai: float, persen: float | None = None, desimal_persen: int = 1) -> str:
@@ -202,7 +207,13 @@ def _prediksi_skenario(df: pd.DataFrame, kriteria: dict, model) -> dict:
     mask = pd.Series(True, index=df.index)
     for kolom, nilai in kriteria.items():
         mask &= df[kolom] == nilai
-    baris = df.loc[mask].iloc[[0]]
+    cocok = df.loc[mask]
+    if cocok.empty:
+        raise ValueError(
+            f"Skenario {kriteria.get('Make')} {kriteria.get('Model')} "
+            "tidak ditemukan pada vehicle_options di app_options.json."
+        )
+    baris = cocok.iloc[[0]].to_frame().T
     fitur = baris.drop(columns=["MSRP"])
     aktual = float(baris["MSRP"].iloc[0])
     prediksi = float(model.predict(fitur)[0])
@@ -255,12 +266,12 @@ def _catat_riwayat(
 def _tampilkan_sidebar(opsi: dict, model):
     """Render tombol skenario kendaraan nyata dan perbandingan hasil di sidebar."""
     st.sidebar.header("🎯 Uji Skenario Nyata")
-    st.sidebar.caption("Klik skenario untuk memprediksi kendaraan asli dari `data.csv`.")
+    st.sidebar.caption("Klik skenario untuk membandingkan prediksi dengan MSRP pada app_options.json.")
     median_pasar = float(opsi.get("market_median_msrp", 29995.0))
 
     for label, kriteria in SKENARIO_NYATA:
         if st.sidebar.button(label, width="stretch"):
-            df = muat_data()
+            df = _muat_df_opsi(opsi)
             hasil = _prediksi_skenario(df, kriteria, model)
             hasil["skenario"] = label
             st.session_state["skenario_terpilih"] = hasil
@@ -343,88 +354,202 @@ def _grafik_distribusi_merek(make: str, opsi: dict, harga_prediksi: float | None
     st.altair_chart(chart, width="stretch")
 
 
+def _nilai_urut(series: pd.Series):
+    """Ambil pilihan unik dari dataset, urutkan angka/nilai teks, dan pertahankan nilai kosong."""
+    nilai = series.dropna().unique().tolist()
+    try:
+        nilai = sorted(nilai)
+    except TypeError:
+        nilai = sorted(nilai, key=lambda x: str(x).lower())
+    if series.isna().any():
+        nilai.append(None)
+    return nilai
+
+
+def _label_nilai(nilai):
+    return "(Kosong / tidak tersedia)" if pd.isna(nilai) else str(nilai)
+
+
+def _filter_nilai(df: pd.DataFrame, kolom: str, nilai):
+    """Filter nilai biasa maupun nilai kosong dari tabel opsi."""
+    return df[df[kolom].isna()] if pd.isna(nilai) else df[df[kolom].eq(nilai)]
+
+
+def _reset_spesifikasi():
+    """Hapus pilihan spesifikasi agar terisi ulang saat Make/Model berubah."""
+    for key in (
+        "cascade_year", "cascade_fuel", "cascade_hp", "cascade_cyl",
+        "cascade_trans", "cascade_drive", "cascade_doors", "cascade_category",
+        "cascade_size", "cascade_style", "cascade_hwy", "cascade_city",
+        "cascade_popularity",
+    ):
+        st.session_state.pop(key, None)
+
+
+def _reset_model_dan_spesifikasi():
+    """Reset Model dan seluruh spesifikasi ketika Make berubah."""
+    st.session_state.pop("cascade_model", None)
+    _reset_spesifikasi()
+
+
+def _isi_dropdown_spesifikasi(df_model: pd.DataFrame, kolom: str, label: str, key: str):
+    """Dropdown dengan opsi dari Make+Model terpilih dan nilai awal dari satu baris model."""
+    pilihan = _nilai_urut(df_model[kolom])
+    if not pilihan:
+        st.error(f"Tidak ada pilihan yang tersedia untuk {label} pada model ini.")
+        return None
+
+    # Saat Make/Model baru dipilih, gunakan spesifikasi dari baris kendaraan pertama.
+    if key not in st.session_state:
+        nilai_awal = df_model.iloc[0][kolom]
+        if pd.isna(nilai_awal):
+            nilai_awal = None
+        st.session_state[key] = nilai_awal if nilai_awal in pilihan else pilihan[0]
+    elif st.session_state[key] not in pilihan:
+        st.session_state[key] = pilihan[0]
+
+    return st.selectbox(
+        label,
+        pilihan,
+        format_func=_label_nilai,
+        key=key,
+    )
+
+
 def _tampilkan_tab_simulasi(opsi: dict, model):
-    """Render formulir simulasi, 3 kartu metrik, distribusi merek, dan riwayat sesi."""
+    """Form: Make/Model menentukan nilai awal spesifikasi; semua spesifikasi tetap bisa dipilih."""
     st.subheader("Simulasi Spesifikasi Kendaraan")
-    st.caption("Masukkan spesifikasi kendaraan, model akan memperkirakan harga dalam dolar AS.")
+    st.caption(
+        "Pilih merek dan model. Spesifikasi lainnya akan terisi otomatis sesuai kendaraan, "
+        "tetapi setiap dropdown tetap bisa diubah."
+    )
+
+    kolom_fitur = [
+        "Make", "Model", "Year", "Engine Fuel Type", "Engine HP",
+        "Engine Cylinders", "Transmission Type", "Driven_Wheels",
+        "Number of Doors", "Market Category", "Vehicle Size",
+        "Vehicle Style", "highway MPG", "city mpg", "Popularity",
+    ]
+    kolom_spesifikasi = [
+        ("Year", "Tahun kendaraan", "cascade_year"),
+        ("Engine Fuel Type", "Bahan bakar", "cascade_fuel"),
+        ("Engine HP", "Tenaga mesin (HP)", "cascade_hp"),
+        ("Engine Cylinders", "Jumlah silinder", "cascade_cyl"),
+        ("Transmission Type", "Transmisi", "cascade_trans"),
+        ("Driven_Wheels", "Penggerak roda", "cascade_drive"),
+        ("Number of Doors", "Jumlah pintu", "cascade_doors"),
+        ("Market Category", "Kategori pasar (Market Category)", "cascade_category"),
+        ("Vehicle Size", "Ukuran kendaraan", "cascade_size"),
+        ("Vehicle Style", "Bentuk bodi", "cascade_style"),
+        ("highway MPG", "Konsumsi jalan raya (highway MPG)", "cascade_hwy"),
+        ("city mpg", "Konsumsi dalam kota (city MPG)", "cascade_city"),
+        ("Popularity", "Popularitas", "cascade_popularity"),
+    ]
+    try:
+        df = _muat_df_opsi(opsi).copy()
+    except (KeyError, TypeError, ValueError) as err:
+        st.error(str(err))
+        return
+
+    kolom_wajib = kolom_fitur + ["MSRP"]
+    kolom_hilang = [kolom for kolom in kolom_wajib if kolom not in df.columns]
+    if kolom_hilang:
+        st.error(
+            "Kolom berikut belum tersedia di vehicle_options pada app_options.json: "
+            + ", ".join(kolom_hilang)
+        )
+        return
+
+    # Make dan Model menjadi dasar pemilihan semua spesifikasi.
+    make_options = _nilai_urut(df["Make"])
+    make_default = opsi.get("defaults", opsi.get("default", {})).get("Make")
+    if "cascade_make" not in st.session_state and make_default in make_options:
+        st.session_state["cascade_make"] = make_default
+    if "cascade_make" in st.session_state and st.session_state["cascade_make"] not in make_options:
+        st.session_state.pop("cascade_make", None)
 
     kiri, kanan = st.columns(2)
     with kiri:
-        make = st.selectbox("Merek (Make)", opsi["makes"], index=opsi["makes"].index(opsi["default"]["Make"]))
-        model_name = st.selectbox("Model", opsi["models_per_make"][make])
-        year = st.slider("Tahun", opsi["year_min"], opsi["year_max"], opsi["default"]["Year"])
-        hp = st.number_input("Tenaga mesin (HP)", 50, 1100, int(opsi["default"]["Engine HP"]))
-        cyl = st.selectbox(
-            "Jumlah silinder",
-            opsi["cylinders"],
-            index=opsi["cylinders"].index(opsi["default"]["Engine Cylinders"]),
+        make = st.selectbox(
+            "Merek (Make)", make_options, format_func=_label_nilai,
+            key="cascade_make", on_change=_reset_model_dan_spesifikasi,
         )
-        doors = st.selectbox(
-            "Jumlah pintu",
-            opsi["doors"],
-            index=opsi["doors"].index(opsi["default"]["Number of Doors"]),
-        )
-        popularity = st.number_input("Popularitas (skor)", 0, 6000, int(opsi["default"]["Popularity"]))
-    with kanan:
-        fuel = st.selectbox("Bahan bakar", opsi["fuel"])
-        trans = st.selectbox("Transmisi", opsi["transmission"])
-        drive = st.selectbox("Penggerak roda", opsi["driven_wheels"])
-        size = st.selectbox("Ukuran kendaraan", opsi["vehicle_size"])
-        style = st.selectbox("Bentuk bodi", opsi["vehicle_style"])
-        hwy = st.number_input("Konsumsi jalan raya (highway MPG)", 5, 150, int(opsi["default"]["highway MPG"]))
-        city = st.number_input("Konsumsi dalam kota (city MPG)", 5, 150, int(opsi["default"]["city mpg"]))
-        kategori = st.multiselect("Kategori pasar (opsional)", opsi["market_categories"])
 
-    if fuel == "electric" and cyl != 0:
-        st.info(
-            "Mobil listrik (`electric`) umumnya tidak memiliki silinder (`0.0`). "
-            "Pertimbangkan mengatur **Jumlah silinder** ke `0.0` agar estimasi lebih sesuai."
+        df_make = df[df["Make"].eq(make)]
+        model_options = _nilai_urut(df_make["Model"])
+        if not model_options:
+            st.warning("Tidak ada model untuk merek tersebut.")
+            return
+        if "cascade_model" in st.session_state and st.session_state["cascade_model"] not in model_options:
+            st.session_state.pop("cascade_model", None)
+        model_name = st.selectbox(
+            "Model", model_options, format_func=_label_nilai,
+            key="cascade_model", on_change=_reset_spesifikasi,
         )
+
+    # Semua nilai spesifikasi diambil dari seluruh varian Make+Model ini.
+    # Dengan begitu dropdown tetap menyediakan alternatif, bukan terkunci pada satu baris.
+    df_model = df_make[df_make["Model"].eq(model_name)].copy()
+    if df_model.empty:
+        st.warning("Tidak ada data spesifikasi untuk kombinasi Make dan Model tersebut.")
+        return
+
+    spesifikasi = {}
+    kolom_kiri = kolom_spesifikasi[:7]
+    kolom_kanan = kolom_spesifikasi[7:]
+    with kiri:
+        for kolom, label, key in kolom_kiri:
+            spesifikasi[kolom] = _isi_dropdown_spesifikasi(df_model, kolom, label, key)
+    with kanan:
+        for kolom, label, key in kolom_kanan:
+            spesifikasi[kolom] = _isi_dropdown_spesifikasi(df_model, kolom, label, key)
+
+    st.caption(
+        f"Pilihan spesifikasi mengikuti {make} {model_name} "
+        f"({len(df_model)} kombinasi/varian tersedia)."
+    )
+
+    baris_input = {"Make": make, "Model": model_name, **spesifikasi}
+    baris = pd.DataFrame([baris_input], columns=kolom_fitur)
 
     median_pasar = float(opsi.get("market_median_msrp", 29995.0))
-    test_mae = float(opsi["test_mae"])
+    test_mae = float(opsi.get("test_mae", opsi.get("model_evaluation", {}).get("test", {}).get("mae", 0.0)))
 
     if st.button("Prediksi harga", type="primary"):
-        baris = pd.DataFrame([{
-            "Make": make, "Model": model_name, "Year": year, "Engine Fuel Type": fuel,
-            "Engine HP": hp, "Engine Cylinders": cyl, "Transmission Type": trans,
-            "Driven_Wheels": drive, "Number of Doors": doors,
-            "Market Category": ",".join(kategori) if kategori else None,
-            "Vehicle Size": size, "Vehicle Style": style, "highway MPG": hwy,
-            "city mpg": city, "Popularity": popularity,
-        }])
-        harga = float(model.predict(baris)[0])
-        median_merek = float(opsi.get("make_median_msrp", {}).get(make, median_pasar))
-        selisih_pasar = harga - median_pasar
-        selisih_merek = harga - median_merek
+        try:
+            harga = float(model.predict(baris)[0])
+            median_merek = float(opsi.get("make_median_msrp", {}).get(make, median_pasar))
+            selisih_pasar = harga - median_pasar
+            selisih_merek = harga - median_merek
 
-        st.session_state["prediksi_terakhir"] = {
-            "make": make,
-            "model": model_name,
-            "year": year,
-            "harga": harga,
-            "median_pasar": median_pasar,
-            "selisih_pasar": selisih_pasar,
-            "persen_pasar": (selisih_pasar / median_pasar) * 100.0,
-            "median_merek": median_merek,
-            "selisih_merek": selisih_merek,
-            "persen_merek": (selisih_merek / median_merek) * 100.0,
-            "batas_bawah": max(0.0, harga - test_mae),
-            "batas_atas": harga + test_mae,
-        }
-        _catat_riwayat(
-            sumber="Manual",
-            make=make,
-            model_name=model_name,
-            year=year,
-            fuel=fuel,
-            hp=int(hp),
-            cyl=cyl,
-            prediksi=harga,
-            median_pasar=median_pasar,
-        )
+            st.session_state["prediksi_terakhir"] = {
+                "make": make,
+                "model": model_name,
+                "year": spesifikasi["Year"],
+                "harga": harga,
+                "median_pasar": median_pasar,
+                "selisih_pasar": selisih_pasar,
+                "persen_pasar": (selisih_pasar / median_pasar) * 100.0 if median_pasar else 0.0,
+                "median_merek": median_merek,
+                "selisih_merek": selisih_merek,
+                "persen_merek": (selisih_merek / median_merek) * 100.0 if median_merek else 0.0,
+                "batas_bawah": max(0.0, harga - test_mae),
+                "batas_atas": harga + test_mae,
+            }
+            _catat_riwayat(
+                sumber="Manual",
+                make=make,
+                model_name=model_name,
+                year=int(spesifikasi["Year"]) if pd.notna(spesifikasi["Year"]) else 0,
+                fuel=str(spesifikasi["Engine Fuel Type"]),
+                hp=int(spesifikasi["Engine HP"]) if pd.notna(spesifikasi["Engine HP"]) else 0,
+                cyl=float(spesifikasi["Engine Cylinders"]) if pd.notna(spesifikasi["Engine Cylinders"]) else 0.0,
+                prediksi=harga,
+                median_pasar=median_pasar,
+            )
+        except Exception as err:
+            st.error(f"Prediksi gagal dilakukan: {err}")
 
-    # Baris Atas: 3 Kartu st.metric
     hasil = st.session_state.get("prediksi_terakhir")
     if hasil:
         st.divider()
@@ -447,14 +572,13 @@ def _tampilkan_tab_simulasi(opsi: dict, model):
             delta_color="off",
         )
 
-    # Baris Tengah: Grafik Distribusi Harga Merek Terpilih (Panel 1)
     st.divider()
+    hasil = st.session_state.get("prediksi_terakhir")
     merek_grafik = hasil["make"] if hasil and hasil["make"] == make else make
     harga_garis = hasil["harga"] if hasil and hasil["make"] == make else None
     _grafik_distribusi_merek(merek_grafik, opsi, harga_garis)
     st.caption("Garis merah menunjukkan posisi prediksi saat ini; garis abu-abu putus-putus menunjukkan median harga merek.")
 
-    # Baris Bawah: Tabel Riwayat Simulasi
     riwayat = st.session_state["riwayat_prediksi"]
     if riwayat:
         st.divider()
@@ -868,6 +992,7 @@ def _terapkan_tampilan(latar_hero: str = "", latar_halaman: str = ""):
 def _ke_halaman_prediksi():
     """Pindahkan pengguna ke halaman prediksi saat tombol beranda ditekan."""
     st.session_state["halaman_app"] = "Prediksi Harga"
+    st.session_state["pilihan_halaman_app"] = "Prediksi Harga"
 
 
 def _tampilkan_beranda():
@@ -939,7 +1064,6 @@ def main():
                 st.session_state["halaman_app"] = halaman
                 st.rerun()
             st.divider()
-            st.caption("Pusat Evaluasi Model berisi metrik, grafik, eksperimen, dan detail teknis untuk kebutuhan presentasi.")
 
     st.divider()
     halaman = st.session_state["halaman_app"]
